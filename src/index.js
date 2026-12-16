@@ -101,7 +101,8 @@ function extractPosts(body,limit=5){
   walk(d); return [...new Set(posts)].slice(0,limit);
 }
 
-async function weverseLatest(env){
+function shape(o,d=0){if(d>4)return typeof o;if(Array.isArray(o))return["array",o.length,o[0]?shape(o[0],d+1):null];if(o&&typeof o==="object"){const r={};for(const[k,v]of Object.entries(o).slice(0,40))r[k]=shape(v,d+1);return r}return typeof o+":"+(typeof o==="string"?o.slice(0,80):String(o).slice(0,40))}
+async function weverseLatest(env,debug){
   const modes=await wvsAuthModes(env);
   const errors=[];
   for(const mode of modes){
@@ -112,7 +113,7 @@ async function weverseLatest(env){
     if(!id){errors.push(`${mode.label}: 社区接口 HTTP ${cid.status} ${cid.body.slice(0,120)}`);continue}
     for(const u of [`/post/v1.0/community-${id}/artistTabPosts?fieldSet=postsV1&limit=10&pagingType=CURSOR`,`/feed/v1.0/community-${id}/feed?limit=10`]){
       const r=await signedGrab(u,h);
-      const posts=r.ok?extractPosts(r.body,5):[];
+      if(debug&&r.ok){try{return "SHAPE "+JSON.stringify(shape(JSON.parse(r.body))).slice(0,3500)}catch(e){return "RAW "+r.body.slice(0,1000)}} const posts=r.ok?extractPosts(r.body,5):[];
       if(posts.length) return `Weverse TWS（${mode.label}）\n`+posts.map((x,i)=>`${i+1}. ${x}`).join("\n")+"\n来源: https://weverse.io/tws/feed";
       errors.push(`${mode.label}: ${u.split("?")[0]} HTTP ${r.status}`);
     }
@@ -121,7 +122,7 @@ async function weverseLatest(env){
 }
 async function call(env,name,a={}){const q=encodeURIComponent(a.query||"TWS");const parts=[];
 if(name==="tws_status"){const has=Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD);const ck=normalizeCookie(env.WEVERSE_COOKIE);const names=ck?ck.split("; ").map(x=>x.split("=")[0]):[];const login=has?await wvsLogin(env):{error:"未配置"};return text(`WVS双方案: 账密自动登录${has?"已配置":"未配置"}（${login.error?login.error:"登录成功"}）/ Cookie ${ck?"已配置":"未配置"}，含 access_token: ${names.includes("we2_access_token")?"是":"否"}，cookie名: ${names.join(",")||"无"}\nIG: @tws_pledis 公开兜底\n热点: 小红书/微博/抖音/脆/X/IG 公开网页集合\n说明: MCP不会自动推送，角色每次开口前主动调 tws_latest。`)}
-if(name==="weverse_latest")return text(await weverseLatest(env));
+if(name==="weverse_latest")return text(await weverseLatest(env,a.debug));
 if(name==="ig_latest")return text(await source("IG @tws_pledis","https://www.instagram.com/tws_pledis/"));
 if(name==="fandom_hotspots"||name==="tws_latest"){
 if(name==="tws_latest"){parts.push(await weverseLatest(env));parts.push(await source("IG @tws_pledis","https://www.instagram.com/tws_pledis/"))}
@@ -131,9 +132,9 @@ return text(parts.join("\n\n")+"\n\n角色用法: 只挑最新/最热一件，�
 return{content:[{type:"text",text:"未知工具"}],isError:true}}
 function auth(req,env,url){if(!env.MCP_API_KEY)return true;const b=(req.headers.get("authorization")||"").replace(/^Bearer\s+/i,"");return b===env.MCP_API_KEY||req.headers.get("x-api-key")===env.MCP_API_KEY||decodeURIComponent(url.pathname.replace(/^\/mcp\/?/,""))===env.MCP_API_KEY}
 export default{async fetch(req,env){const url=new URL(req.url);if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
-if(url.pathname==="/"||url.pathname==="/health")return json({ok:true,name:"tws-live-mcp",version:"3.1.0",mcp:url.origin+"/mcp",tools:TOOLS.map(t=>t.name),weverse_credentials_set:Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD),weverse_cookie_set:Boolean(normalizeCookie(env.WEVERSE_COOKIE)),mcp_key_set:Boolean(env.MCP_API_KEY)});
+if(url.pathname==="/"||url.pathname==="/health")return json({ok:true,name:"tws-live-mcp",version:"3.2.0",mcp:url.origin+"/mcp",tools:TOOLS.map(t=>t.name),weverse_credentials_set:Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD),weverse_cookie_set:Boolean(normalizeCookie(env.WEVERSE_COOKIE)),mcp_key_set:Boolean(env.MCP_API_KEY)});
 if(url.pathname==="/mcp"||url.pathname.startsWith("/mcp/")){if(req.method!=="POST")return json({error:"Use POST"},405);if(!auth(req,env,url))return json({jsonrpc:"2.0",id:null,error:{code:-32001,message:"Unauthorized"}},401);
 const body=await req.json().catch(()=>null);if(!body)return json({error:"Parse error"},400);const msgs=Array.isArray(body)?body:[body];const out=[];
-for(const m of msgs){if(m.id==null)continue;let result;if(m.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"tws-live-mcp",version:"3.1.0"},instructions:"开口前先调 tws_latest，只带一件最新动态聊，查不到不编。"};else if(m.method==="ping")result={};else if(m.method==="tools/list")result={tools:TOOLS};else if(m.method==="tools/call")result=await call(env,m.params?.name,m.params?.arguments||{});else{out.push({jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}});continue}out.push({jsonrpc:"2.0",id:m.id,result})}
+for(const m of msgs){if(m.id==null)continue;let result;if(m.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"tws-live-mcp",version:"3.2.0"},instructions:"开口前先调 tws_latest，只带一件最新动态聊，查不到不编。"};else if(m.method==="ping")result={};else if(m.method==="tools/list")result={tools:TOOLS};else if(m.method==="tools/call")result=await call(env,m.params?.name,m.params?.arguments||{});else{out.push({jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}});continue}out.push({jsonrpc:"2.0",id:m.id,result})}
 return json(Array.isArray(body)?out:out[0])}
 return new Response("Not Found",{status:404,headers:cors})}};
