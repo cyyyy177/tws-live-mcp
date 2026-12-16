@@ -27,7 +27,7 @@ async function wvsLogin(env){
   // Route 1: OAuth password grant, RSA-OAEP encrypted password
   try{
     const enc=await encryptPw(pw);
-    const r=await fetch("https://accountapi.weverse.io/api/v1/oauth/token",{method:"POST",headers:{"Content-Type":"application/json","User-Agent":UA,Referer:"https://account.weverse.io/"},body:JSON.stringify({grant_type:"password",client_id:"weverse-test",username:email,password:enc})});
+    const r=await fetch("https://accountapi.weverse.io/api/v1/oauth/token",{method:"POST",headers:{"Content-Type":"application/json","User-Agent":UA,Referer:"https://account.weverse.io/"},body:JSON.stringify({grant_type:"password",client_id:"weverse",username:email,password:enc})});
     const d=await r.json().catch(()=>({}));
     const tok=d.access_token||d.accessToken;
     if(tok){cached={token:tok,exp:Date.now()+((d.expires_in||3600)*1000)};return cached}
@@ -70,28 +70,57 @@ async function wvsAuthModes(env){
   else if(!modes.length) modes.push({error:login.error});
   return modes;
 }
+
+const WVS_HMAC="9451e9ee838bf9180b32fceea9bb68b0427bc6a8";
+async function signedGrab(path,headers={}){
+  const full=path+(path.includes("?")?"&":"?")+"appId=be4d79eb8fc7bd008ee82c8ec4ff6fd4&platform=WEB&os=WEB&language=zh-cn&wpf=pc";
+  // common params must come first for HMAC: rebuild
+  const [base,qs]=full.split("?"); const params=new URLSearchParams(qs);
+  const ordered=new URLSearchParams(); for(const k of ["appId","platform","os","language","wpf"]) ordered.set(k,params.get(k));
+  for(const [k,v] of params) if(!ordered.has(k)) ordered.set(k,v);
+  const signedPath=base+"?"+ordered.toString();
+  const pad=String(Date.now());
+  const key=await crypto.subtle.importKey("raw",new TextEncoder().encode(WVS_HMAC),{name:"HMAC",hash:"SHA-1"},false,["sign"]);
+  const sig=b64(await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(signedPath.slice(0,255)+pad)));
+  const url="https://global.apis.naver.com/wev-web/wevweb"+signedPath+"&wmd="+encodeURIComponent(sig)+"&wmsgpad="+pad;
+  return grab(url,{Referer:"https://weverse.io/",Origin:"https://weverse.io",Accept:"application/json",...headers});
+}
+function extractPosts(body,limit=5){
+  let d; try{d=JSON.parse(body)}catch{return[]}
+  const posts=[];
+  const walk=o=>{if(!o||typeof o!=="object"||posts.length>=limit*3)return;
+    if(Array.isArray(o)){o.forEach(walk);return}
+    const bodyText=o.body||o.content||o.text||o.title;
+    const author=o.author?.profileName||o.author?.name||o.profileName||o.artist?.profileName||o.member?.profileName;
+    if(typeof bodyText==="string"&&bodyText.trim().length>1&&(author||o.createdAt||o.postId||o.id)){
+      const when=o.createdAt?new Date(o.createdAt).toISOString().slice(0,16).replace("T"," "):"";
+      const photos=(o.photos||o.images||o.media||[]).length;
+      posts.push(`${author?author+" ":""}${when?"("+when+") ":""}${bodyText.replace(/<[^>]+>/g," ").replace(/\s+/g," ").trim().slice(0,300)}${photos?` [图/视频 ${photos}]`:""}`);
+    }
+    Object.values(o).forEach(walk)};
+  walk(d); return [...new Set(posts)].slice(0,limit);
+}
+
 async function weverseLatest(env){
   const modes=await wvsAuthModes(env);
-  if(modes[0]?.error) return "Weverse TWS\n"+modes[0].error+"\n来源: https://weverse.io/tws/feed";
+  const errors=[];
   for(const mode of modes){
-  const h=mode.headers;
-  // API first: community id then feed-ish endpoints, fall back to web feed with token
-  const cid=await grab("https://global.apis.naver.com/weverse/wevweb/community/v1.0/communityIdUrlPathByUrlPathArtistCode?keyword=tws&appId=be4d79eb8fc7bd008ee82c8ec4ff6fd4&platform=WEB",h);
-  let id=null; try{id=JSON.parse(cid.body).communityId}catch{}
-  if(id){
-    for(const u of [
-      `https://global.apis.naver.com/weverse/wevweb/post/v1.0/community-${id}/artistTabPosts?fieldSet=postV1&appId=be4d79eb8fc7bd008ee82c8ec4ff6fd4&platform=WEB`,
-      `https://global.apis.naver.com/weverse/wevweb/feed/v1.0/community-${id}/feed?appId=be4d79eb8fc7bd008ee82c8ec4ff6fd4&platform=WEB`]){
-      const r=await grab(u,h); const s=r.ok?snippets(r.body,10):[];
-      if(s.length) return `Weverse TWS（${mode.label}）\n`+s.map((x,i)=>`${i+1}. ${x}`).join("\n")+"\n来源: https://weverse.io/tws/feed";
+    if(mode.error){errors.push(mode.error);continue}
+    const h=mode.headers;
+    const cid=await signedGrab("/community/v1.0/communityIdUrlPathByUrlPathArtistCode?keyword=tws",h);
+    let id=null; try{id=JSON.parse(cid.body).communityId}catch{}
+    if(!id){errors.push(`${mode.label}: 社区接口 HTTP ${cid.status} ${cid.body.slice(0,120)}`);continue}
+    for(const u of [`/post/v1.0/community-${id}/artistTabPosts?fieldSet=postsV1&limit=10&pagingType=CURSOR`,`/feed/v1.0/community-${id}/feed?limit=10`]){
+      const r=await signedGrab(u,h);
+      const posts=r.ok?extractPosts(r.body,5):[];
+      if(posts.length) return `Weverse TWS（${mode.label}）\n`+posts.map((x,i)=>`${i+1}. ${x}`).join("\n")+"\n来源: https://weverse.io/tws/feed";
+      errors.push(`${mode.label}: ${u.split("?")[0]} HTTP ${r.status}`);
     }
   }
-  const web=await source(`Weverse TWS（${mode.label}）`,"https://weverse.io/tws/feed",h);
-  if(!/未提取到明确动态|抓取失败/.test(web)||mode===modes[modes.length-1]) return web;
-  }
+  return "Weverse TWS\n没拿到动态，不要编造。诊断: "+errors.join(" | ")+"\n来源: https://weverse.io/tws/feed";
 }
 async function call(env,name,a={}){const q=encodeURIComponent(a.query||"TWS");const parts=[];
-if(name==="tws_status"){const has=Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD);const hasCookie=Boolean(normalizeCookie(env.WEVERSE_COOKIE));return text(`WVS双方案: 账密自动登录${has?"已配置":"未配置"} / Cookie登录态${hasCookie?"已配置":"未配置（可选兜底）"}\nIG: @tws_pledis 公开兜底\n热点: 小红书/微博/抖音/脆/X/IG 公开网页集合\n说明: MCP不会自动推送，角色每次开口前主动调 tws_latest。`)}
+if(name==="tws_status"){const has=Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD);const ck=normalizeCookie(env.WEVERSE_COOKIE);const names=ck?ck.split("; ").map(x=>x.split("=")[0]):[];const login=has?await wvsLogin(env):{error:"未配置"};return text(`WVS双方案: 账密自动登录${has?"已配置":"未配置"}（${login.error?login.error:"登录成功"}）/ Cookie ${ck?"已配置":"未配置"}，含 access_token: ${names.includes("we2_access_token")?"是":"否"}，cookie名: ${names.join(",")||"无"}\nIG: @tws_pledis 公开兜底\n热点: 小红书/微博/抖音/脆/X/IG 公开网页集合\n说明: MCP不会自动推送，角色每次开口前主动调 tws_latest。`)}
 if(name==="weverse_latest")return text(await weverseLatest(env));
 if(name==="ig_latest")return text(await source("IG @tws_pledis","https://www.instagram.com/tws_pledis/"));
 if(name==="fandom_hotspots"||name==="tws_latest"){
@@ -102,9 +131,9 @@ return text(parts.join("\n\n")+"\n\n角色用法: 只挑最新/最热一件，�
 return{content:[{type:"text",text:"未知工具"}],isError:true}}
 function auth(req,env,url){if(!env.MCP_API_KEY)return true;const b=(req.headers.get("authorization")||"").replace(/^Bearer\s+/i,"");return b===env.MCP_API_KEY||req.headers.get("x-api-key")===env.MCP_API_KEY||decodeURIComponent(url.pathname.replace(/^\/mcp\/?/,""))===env.MCP_API_KEY}
 export default{async fetch(req,env){const url=new URL(req.url);if(req.method==="OPTIONS")return new Response(null,{status:204,headers:cors});
-if(url.pathname==="/"||url.pathname==="/health")return json({ok:true,name:"tws-live-mcp",version:"3.0.0",mcp:url.origin+"/mcp",tools:TOOLS.map(t=>t.name),weverse_credentials_set:Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD),weverse_cookie_set:Boolean(normalizeCookie(env.WEVERSE_COOKIE)),mcp_key_set:Boolean(env.MCP_API_KEY)});
+if(url.pathname==="/"||url.pathname==="/health")return json({ok:true,name:"tws-live-mcp",version:"3.1.0",mcp:url.origin+"/mcp",tools:TOOLS.map(t=>t.name),weverse_credentials_set:Boolean((env.WEVERSE_EMAIL||env.WEVERSE_USERNAME)&&env.WEVERSE_PASSWORD),weverse_cookie_set:Boolean(normalizeCookie(env.WEVERSE_COOKIE)),mcp_key_set:Boolean(env.MCP_API_KEY)});
 if(url.pathname==="/mcp"||url.pathname.startsWith("/mcp/")){if(req.method!=="POST")return json({error:"Use POST"},405);if(!auth(req,env,url))return json({jsonrpc:"2.0",id:null,error:{code:-32001,message:"Unauthorized"}},401);
 const body=await req.json().catch(()=>null);if(!body)return json({error:"Parse error"},400);const msgs=Array.isArray(body)?body:[body];const out=[];
-for(const m of msgs){if(m.id==null)continue;let result;if(m.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"tws-live-mcp",version:"3.0.0"},instructions:"开口前先调 tws_latest，只带一件最新动态聊，查不到不编。"};else if(m.method==="ping")result={};else if(m.method==="tools/list")result={tools:TOOLS};else if(m.method==="tools/call")result=await call(env,m.params?.name,m.params?.arguments||{});else{out.push({jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}});continue}out.push({jsonrpc:"2.0",id:m.id,result})}
+for(const m of msgs){if(m.id==null)continue;let result;if(m.method==="initialize")result={protocolVersion:"2025-03-26",capabilities:{tools:{}},serverInfo:{name:"tws-live-mcp",version:"3.1.0"},instructions:"开口前先调 tws_latest，只带一件最新动态聊，查不到不编。"};else if(m.method==="ping")result={};else if(m.method==="tools/list")result={tools:TOOLS};else if(m.method==="tools/call")result=await call(env,m.params?.name,m.params?.arguments||{});else{out.push({jsonrpc:"2.0",id:m.id,error:{code:-32601,message:"Method not found"}});continue}out.push({jsonrpc:"2.0",id:m.id,result})}
 return json(Array.isArray(body)?out:out[0])}
 return new Response("Not Found",{status:404,headers:cors})}};
